@@ -1,5 +1,8 @@
 {
   "name": "church-accounting",
+  // The church Cloudflare account. Pinned so a login that can see more than one account never
+  // deploys or migrates into the wrong one.
+  "account_id": "0d90c4ddf01651a9ba671fc7b313eb0c",
   "main": "src/index.ts",
   "compatibility_date": "2026-09-01",
   // Only the Access-protected custom domain serves this app. Never add the main site
