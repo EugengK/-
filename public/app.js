@@ -588,7 +588,8 @@ async function remindDue() {
 async function renderExpenses() {
   const ticket = newTicket();
   const view = location.hash.split("/")[1] || (isEditor() ? "new" : "list"); // new | list | fixed
-  const [depts, cats] = await Promise.all([api("GET", "/api/departments"), api("GET", "/api/expense-categories")]);
+  const [depts, rawCats] = await Promise.all([api("GET", "/api/departments"), api("GET", "/api/expense-categories")]);
+  const cats = withCategoryPaths(rawCats);
   const seg = h("div", { class: "seg mt", role: "tablist" },
     ...[["new", "지출 입력"], ["list", "지출 내역"], ["fixed", "고정 지출"]]
       .filter(([k]) => k === "list" || isEditor())
@@ -1349,7 +1350,7 @@ function importCard(after) {
  * pills. Only the pastor gets '편집': add (several at once, comma-separated), rename, or take an
  * item off the list. Nothing is deleted; past records keep the name they were saved with.
  */
-function listCard(title, path, { tag, note } = {}) {
+function listCard(title, path, { tag, note, nested = false } = {}) {
   const pills = h("div", { class: "pills" });
   const editBtn = h("button", { type: "button", class: "mini registry-only" }, "편집");
   const input = h("input", { placeholder: "새 항목 (여러 개는 쉼표로: 교육부, 청년부)", maxlength: 300, "aria-label": `${title} 추가` });
@@ -1358,12 +1359,15 @@ function listCard(title, path, { tag, note } = {}) {
   let editing = false;
   let rows = [];
   const draw = () => {
-    const shown = editing ? rows : rows.filter((r) => r.is_active);
+    let shown = editing ? rows : rows.filter((r) => r.is_active);
+    // 세부 항목 follow their 큰 항목, shown as "› 이름".
+    if (nested) shown = withCategoryPaths(shown).map((r) => ({ ...r, label: r.parent_id ? `› ${rows.find((x) => x.id === r.id).name}` : r.name, name: rows.find((x) => x.id === r.id).name }));
     pills.replaceChildren(...(shown.length
       ? shown.map((r) =>
-          h("span", { class: `pill ${r.is_active ? "" : "off"}` }, r.name, tag?.(r) ?? null,
+          h("span", { class: `pill ${r.is_active ? "" : "off"}` }, r.label ?? r.name, tag?.(r) ?? null,
             editing
               ? [
+                  nested && !r.parent_id ? h("button", { type: "button", class: "pill-btn", "aria-label": `${r.name} 세부 항목 추가`, title: "세부 항목 추가", onclick: (e) => addSub(e.currentTarget, r) }, "＋") : null,
                   h("button", { type: "button", class: "pill-btn", "aria-label": `${r.name} 이름 바꾸기`, onclick: (e) => rename(e.currentTarget, r) }, "✎"),
                   h("button", { type: "button", class: "pill-btn", "aria-label": r.is_active ? `${r.name} 목록에서 빼기` : `${r.name} 다시 쓰기`, onclick: (e) => toggle(e.currentTarget, r) }, r.is_active ? "×" : "↺"),
                 ]
@@ -1380,6 +1384,16 @@ function listCard(title, path, { tag, note } = {}) {
     const name = await ask(`'${r.name}'의 새 이름`, { input: r.name, okText: "변경" });
     if (name === null || name.trim() === r.name) return;
     await act(btn, async () => { await api("PATCH", `${path}/${r.id}`, { name }); await load(); });
+  };
+  const addSub = async (btn, r) => {
+    const text = await ask(`'${r.name}' 아래에 둘 세부 항목\n(여러 개는 쉼표로: 주유, 수리, 보험)`, { input: "", okText: "추가", required: true });
+    if (text === null) return;
+    await act(btn, async () => {
+      const names = [...new Set(text.split(/[,，\n]/).map((v) => v.trim()).filter(Boolean))];
+      for (const name of names) await api("POST", path, { name, sort_order: 100, parent_id: r.id });
+      await load();
+      toast(`${names.length}개를 추가했습니다.`);
+    });
   };
   const toggle = async (btn, r) => {
     if (r.is_active && !(await ask(`'${r.name}'을(를) 목록에서 뺄까요?\n지난 기록은 그대로 남고, 새로 입력할 때 목록에 나오지 않습니다. (↺로 다시 쓸 수 있습니다)`, { okText: "빼기" }))) return;
@@ -1480,7 +1494,7 @@ async function renderSettings() {
     // Titles come with the member list, which only the pastor sees.
     ...(isRegistryAdmin() ? [listCard("직분", "/api/registry/titles", { tag: (t) => (t.term_limited ? h("span", { class: "tag" }, "1년") : null) })] : []),
     listCard("부서", "/api/departments"),
-    listCard("지출 항목", "/api/expense-categories"),
+    listCard("지출 항목", "/api/expense-categories", { nested: true, note: "편집에서 큰 항목 옆 ＋를 누르면 세부 항목(예: 차량관리 › 주유)을 둘 수 있습니다." }),
   ];
   const s = state.settings;
   paint(ticket, 
@@ -1743,7 +1757,360 @@ async function renderReports() {
 
 // ---------- routing ----------
 
-const routes = { entry: () => { location.replace("#offerings/cash"); }, offerings: renderOfferingsTab, expenses: renderExpenses, registry: renderRegistry, settings: renderSettings, reports: renderReports, audit: renderAudit };
+// ---------- 엑셀 올리기 ----------
+// The 재정부 keeps its books in an Excel workbook on a laptop. The workbook is read here, in the
+// browser; only the ledger lines go to the server, and only when 저장 is pressed.
+
+let xlsxLoading = null;
+function loadXlsx() {
+  xlsxLoading ??= new Promise((resolve, reject) => {
+    const s = document.createElement("script");
+    s.src = "/vendor/xlsx.full.min.js";
+    s.onload = () => (window.XLSX ? resolve(window.XLSX) : reject(new Error("엑셀 읽기 도구를 불러오지 못했습니다.")));
+    s.onerror = () => { xlsxLoading = null; reject(new Error("엑셀 읽기 도구를 불러오지 못했습니다. 새로고침 후 다시 시도하세요.")); };
+    document.head.append(s);
+  });
+  return xlsxLoading;
+}
+
+const xlKey = (v) => String(v ?? "").normalize("NFC").replace(/[\s 　]+/g, "").toLowerCase();
+const xlText = (v) => String(v ?? "").normalize("NFC").trim();
+const xlCents = (v) => {
+  if (typeof v === "number") return Number.isFinite(v) ? Math.round(v * 100) : 0;
+  const n = Number(String(v ?? "").replace(/[$,\s]/g, ""));
+  return Number.isFinite(n) ? Math.round(n * 100) : 0;
+};
+
+/** Excel date cell (serial number, or text like 2026-11-08 / 8/11/2026) → YYYY-MM-DD. */
+function xlDate(XLSX, v) {
+  if (typeof v === "number" && v > 30000 && v < 80000) {
+    const d = XLSX.SSF.parse_date_code(v);
+    return d ? `${d.y}-${pad(d.m)}-${pad(d.d)}` : null;
+  }
+  const t = xlText(v);
+  let m = t.match(/^(\d{4})[-./](\d{1,2})[-./](\d{1,2})/);
+  if (m) return `${m[1]}-${pad(+m[2])}-${pad(+m[3])}`;
+  m = t.match(/^(\d{1,2})[/.](\d{1,2})[/.](\d{4})$/); // Australian day/month/year
+  if (m) return `${m[3]}-${pad(+m[2])}-${pad(+m[1])}`;
+  return null;
+}
+
+/** Numbers the n-th identical line, so two identical gifts on one day stay two lines. */
+function keyer() {
+  const seen = new Map();
+  return (base) => {
+    const n = (seen.get(base) ?? 0) + 1;
+    seen.set(base, n);
+    return `${base}|${n}`;
+  };
+}
+
+const SAME_AS_ABOVE = new Set(['"', "〃", "”", "“", "''", "ditto", "상동", "위와같음"]);
+
+/** 수입내역 sheet: one line per giver, appended downwards; date written only on a day's first line. */
+function readOfferingSheet(XLSX, rows, funds) {
+  const header = (rows[0] ?? []).map(xlKey);
+  const col = (...names) => header.findIndex((c) => names.includes(c));
+  const dateCol = col("날자", "날짜", "일자", "date");
+  const giverCol = col("드린이", "이름", "성명", "헌금자");
+  const methodCol = col("납부방법", "방법", "입금방법");
+  const noteCol = col("비고", "메모");
+  if (dateCol < 0 || giverCol < 0) throw new Error("'수입내역' 시트 첫 줄에서 '날자'와 '드린이' 칸을 찾지 못했습니다.");
+  const fundByKey = new Map(funds.map((f) => [xlKey(f.name), f]));
+  const amountCols = header
+    .map((hd, i) => ({ i, label: xlText(rows[0][i]), fund: fundByKey.get(hd) ?? null }))
+    .filter((c) => c.fund || xlKey(c.label) === "기타");
+  const lines = [], problems = [];
+  const next = keyer();
+  let date = null, method = "cash", dayTotal = 0;
+  rows.slice(1).forEach((r, idx) => {
+    const rowNo = idx + 2;
+    const d = xlDate(XLSX, r[dateCol]);
+    if (d && d !== date) { date = d; dayTotal = 0; }
+    const giver = xlText(r[giverCol]);
+    const amounts = amountCols.map((c) => ({ ...c, cents: xlCents(r[c.i]) })).filter((c) => c.cents !== 0);
+    if (!amounts.length || /합계|소계|total/i.test(giver)) return;
+    // A day's 소계 line: a plain number (not a date) in the 날자 column, or no giver and exactly
+    // the day's total so far. It repeats the lines above, so it is not a gift.
+    const rowSum = amounts.reduce((sum, a) => sum + a.cents, 0);
+    const numberInDate = typeof r[dateCol] === "number" && !d;
+    if (numberInDate || (!giver && dayTotal > 0 && rowSum === dayTotal)) { dayTotal = 0; return; }
+    dayTotal += rowSum;
+    if (!date) { problems.push(`${rowNo}번째 줄: 날짜가 없습니다.`); return; }
+    const m = xlKey(methodCol >= 0 ? r[methodCol] : "");
+    if (/온라인|인터넷|계좌|이체|은행|online|bank|transfer/.test(m)) method = "online";
+    else if (/현금|cash/.test(m)) method = "cash";
+    else if (m && !SAME_AS_ABOVE.has(m)) problems.push(`${rowNo}번째 줄: 납부방법 '${xlText(r[methodCol])}'을(를) 몰라 위 줄과 같게 했습니다.`);
+    const note = noteCol >= 0 ? xlText(r[noteCol]).slice(0, 300) || null : null;
+    for (const a of amounts) {
+      if (a.cents < 0) { problems.push(`${rowNo}번째 줄: ${a.label} 금액이 0보다 작아 뺐습니다.`); continue; }
+      lines.push({
+        key: next(`xl:o|${date}|${xlKey(giver) || "무명"}|${xlKey(a.label)}|${a.cents}`),
+        date, giver, fundLabel: a.label, fund_type_id: a.fund?.id ?? null, amount_cents: a.cents, method, note, rowNo,
+      });
+    }
+  });
+  return { lines, problems };
+}
+
+/** 지출 sheet: month blocks ("11월"), a row of Sundays ("1일", "8일" …), then one row per item. */
+function readExpenseSheet(rows, year) {
+  const lines = [], problems = [];
+  const next = keyer();
+  let month = null, dayCols = [], noteCol = -1;
+  rows.forEach((r) => {
+    const cells = r.map(xlText);
+    const monthCell = cells.find((c) => /^\d{1,2}월$/.test(c));
+    if (monthCell && cells.filter(Boolean).length === 1) { month = +monthCell.replace("월", ""); dayCols = []; return; }
+    if (cells.some((c) => /^\d{1,2}일$/.test(c))) {
+      dayCols = cells.map((c, i) => (/^\d{1,2}일$/.test(c) ? { i, day: +c.replace("일", "") } : null)).filter(Boolean);
+      noteCol = cells.findIndex((c) => c === "비고");
+      return;
+    }
+    const label = cells[0];
+    if (!month || !dayCols.length || !label || /합계|소계/.test(label)) return;
+    const note = noteCol >= 0 ? cells[noteCol].slice(0, 300) || null : null;
+    for (const { i, day } of dayCols) {
+      const cents = xlCents(r[i]);
+      if (cents === 0) continue;
+      const date = `${year}-${pad(month)}-${pad(day)}`;
+      if (!isRealYmd(date)) { problems.push(`${month}월 ${day}일은 없는 날짜라 뺐습니다 (${label}).`); continue; }
+      if (cents < 0) { problems.push(`${date} ${label}: 0보다 작은 금액은 뺐습니다.`); continue; }
+      lines.push({ key: next(`xl:e|${date}|${xlKey(label)}|${cents}`), date, label, amount_cents: cents, note });
+    }
+  });
+  return { lines, problems };
+}
+
+/** Summary sheet: row label + 12 monthly cells, used only to cross-check the lines. */
+function readSummary(rows) {
+  const byLabel = new Map();
+  for (const r of rows) {
+    const label = xlKey(r[0]);
+    if (!label || byLabel.has(label)) continue;
+    const months = r.slice(1, 13).map(xlCents);
+    if (months.some((v) => v !== 0)) byLabel.set(label, months);
+  }
+  return byLabel;
+}
+
+const CATEGORY_ALIASES = { 목사사례비: "담임목사사례비", 사례비: "담임목사사례비" };
+const xlChoices = { get() { try { return JSON.parse(localStorage.getItem("xl-choices") || "{}"); } catch { return {}; } }, set(v) { try { localStorage.setItem("xl-choices", JSON.stringify(v)); } catch { /* private window */ } } };
+
+function guessCategory(label, cats, saved) {
+  if (saved?.category_id && cats.some((c) => c.id === saved.category_id)) return saved.category_id;
+  const k = xlKey(label);
+  const target = CATEGORY_ALIASES[k] ?? k;
+  return (cats.find((c) => xlKey(c.name) === target) ?? cats.find((c) => xlKey(c.name) === k))?.id ?? null;
+}
+const guessAccount = (label, saved) => saved?.account ?? (/사례비|공과금|렌트|임대/.test(label) ? "bank" : "cash");
+function guessFund(note, funds) {
+  const k = xlKey(note);
+  return funds.find((f) => f.name.length > 2 && k.includes(xlKey(f.name).replace("헌금", "")))?.id ?? null;
+}
+
+async function renderExcel() {
+  const ticket = newTicket();
+  if (!isEditor()) return paint(ticket, h("h2", {}, "엑셀 올리기"), h("p", { class: "notice" }, "재정 기록 담당만 올릴 수 있습니다."));
+  const [, rawCats] = await Promise.all([loadFunds(), api("GET", "/api/expense-categories")]);
+  const funds = state.funds;
+  const cats = withCategoryPaths(rawCats);
+  const out = h("div");
+  const file = h("input", { type: "file", accept: ".xls,.xlsx", "aria-label": "엑셀 파일 선택" });
+  const drop = h("label", { class: "dropzone" }, h("strong", {}, "엑셀 파일을 여기로 끌어다 놓거나 눌러서 고르세요"), h("span", { class: "muted" }, "재정부 장부 (.xls, .xlsx)"), file);
+  const fromInput = h("input", { type: "date", "aria-label": "이 날짜부터 가져오기" });
+  let book = null;
+
+  const readFile = async (f) => {
+    if (!f) return;
+    if (f.size > 10 * 1024 * 1024) return toast("10MB보다 큰 파일은 올릴 수 없습니다.", true);
+    out.replaceChildren(h("p", { class: "muted" }, "읽는 중…"));
+    try {
+      const XLSX = await loadXlsx();
+      const wb = XLSX.read(new Uint8Array(await f.arrayBuffer()), { type: "array" });
+      const sheet = (name) => {
+        const ws = wb.Sheets[wb.SheetNames.find((n) => xlKey(n) === xlKey(name)) ?? ""];
+        return ws ? XLSX.utils.sheet_to_json(ws, { header: 1, raw: true, defval: "" }) : null;
+      };
+      const income = sheet("수입내역"), spend = sheet("지출"), summary = sheet("Summary");
+      if (!income && !spend) throw new Error("'수입내역' 이나 '지출' 시트가 없습니다. 재정부 장부 파일이 맞는지 확인하세요.");
+      const off = income ? readOfferingSheet(XLSX, income, funds) : { lines: [], problems: [] };
+      const yearText = xlText(spend?.[0]?.find((c) => /\d{4}/.test(xlText(c))) ?? "");
+      const year = +(yearText.match(/(20\d{2})/)?.[1] ?? off.lines[0]?.date.slice(0, 4) ?? hobartToday().slice(0, 4));
+      const exp = spend ? readExpenseSheet(spend, year) : { lines: [], problems: [] };
+      book = { name: f.name, off, exp, summary: summary ? readSummary(summary) : new Map(), year };
+      if (!fromInput.value) {
+        const first = off.lines.map((l) => l.date).sort()[0] ?? hobartToday();
+        fromInput.value = `${first.slice(0, 7)}-01`;
+      }
+      await preview();
+    } catch (err) {
+      out.replaceChildren(h("p", { class: "notice" }, err.message));
+    }
+  };
+  file.onchange = () => readFile(file.files[0]);
+  drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
+  drop.addEventListener("dragleave", () => drop.classList.remove("over"));
+  drop.addEventListener("drop", (e) => { e.preventDefault(); drop.classList.remove("over"); readFile(e.dataTransfer.files[0]); });
+  fromInput.onchange = () => book && preview();
+
+  async function preview() {
+    const from = fromInput.value;
+    if (!isRealYmd(from)) return toast("시작 날짜를 확인하세요.", true);
+    const choices = xlChoices.get();
+    const offLines = book.off.lines.filter((l) => l.date >= from);
+    const expLines = book.exp.lines.filter((l) => l.date >= from);
+    const labels = [...new Set(expLines.map((l) => l.label))];
+    const mapping = Object.fromEntries(labels.map((label) => {
+      const saved = choices[xlKey(label)];
+      return [label, { category_id: guessCategory(label, cats, saved), account: guessAccount(label, saved) }];
+    }));
+    for (const l of offLines) if (!l.fund_type_id) l.fund_type_id = l.chosenFund ?? guessFund(l.note, funds);
+    const dates = [...offLines, ...expLines].map((l) => l.date).sort();
+    const to = dates.at(-1) ?? from;
+
+    const asOffering = (l) => ({ key: l.key, date: l.date, giver: l.giver, fund_type_id: l.fund_type_id ?? funds[0].id, amount_cents: l.amount_cents, method: l.method, note: l.note });
+    const asExpense = (l) => ({ key: l.key, date: l.date, category_id: mapping[l.label].category_id ?? cats[0]?.id ?? 1, amount_cents: l.amount_cents, account: mapping[l.label].account, note: l.note });
+    out.replaceChildren(h("p", { class: "muted" }, "서버의 기록과 맞춰 보는 중… (아직 저장하지 않습니다)"));
+    const check = await api("POST", "/api/import/check", { offerings: offLines.map(asOffering), expenses: expLines.map(asExpense), from, to: to < from ? from : to });
+    const exists = new Set([...check.offerings, ...check.expenses].filter((x) => x.exists).map((x) => x.key));
+    const giverOf = new Map(check.offerings.map((x) => [x.key, x.giver]));
+    const newOff = offLines.filter((l) => !exists.has(l.key));
+    const newExp = expLines.filter((l) => !exists.has(l.key));
+    const goneChecks = new Map();
+
+    // Lines whose 기타 column needs an offering type picked.
+    const fundSel = (l) => {
+      const s = h("select", { "aria-label": "헌금 종류" }, h("option", { value: "" }, "종류 고르기"), funds.map((f) => h("option", { value: f.id, selected: f.id === l.fund_type_id }, f.name)));
+      s.onchange = () => { l.chosenFund = l.fund_type_id = s.value ? +s.value : null; drawSave(); };
+      return s;
+    };
+    const unknownFund = newOff.filter((l) => xlKey(l.fundLabel) === "기타");
+    const visitors = newOff.filter((l) => giverOf.get(l.key)?.kind === "visitor");
+
+    const mapRows = labels.filter((label) => newExp.some((l) => l.label === label)).map((label) => {
+      const m = mapping[label];
+      const cat = h("select", { "aria-label": `${label} 지출 항목` }, h("option", { value: "" }, "항목 고르기"), cats.map((c) => h("option", { value: c.id, selected: c.id === m.category_id }, c.name)));
+      const acc = h("select", { "aria-label": `${label} 지급 계좌` }, h("option", { value: "cash", selected: m.account === "cash" }, "현금"), h("option", { value: "bank", selected: m.account === "bank" }, "은행"));
+      const remember = () => { const all = xlChoices.get(); all[xlKey(label)] = { category_id: m.category_id, account: m.account }; xlChoices.set(all); };
+      cat.onchange = () => { m.category_id = cat.value ? +cat.value : null; remember(); drawSave(); };
+      acc.onchange = () => { m.account = acc.value; remember(); };
+      return h("tr", {}, h("td", {}, label), h("td", {}, cat), h("td", {}, acc));
+    });
+
+    // Cross-check with the workbook's own Summary sheet, per month in range.
+    const months = [...new Set(dates.map((d) => d.slice(0, 7)))].filter((m) => m.startsWith(String(book.year)));
+    const sumBy = (lines, labelOf, label, month) => lines.filter((l) => l.date.startsWith(month) && xlKey(labelOf(l)) === xlKey(label)).reduce((s, l) => s + l.amount_cents, 0);
+    const compareRows = [];
+    for (const month of months) {
+      const mi = +month.slice(5, 7) - 1;
+      const labelsIn = [...new Set([...offLines.filter((l) => l.date.startsWith(month)).map((l) => l.fundLabel), ...expLines.filter((l) => l.date.startsWith(month)).map((l) => l.label)])];
+      for (const label of labelsIn) {
+        const mine = sumBy(offLines, (l) => l.fundLabel, label, month) + sumBy(expLines, (l) => l.label, label, month);
+        const theirs = book.summary.get(xlKey(label))?.[mi];
+        if (theirs === undefined) continue;
+        compareRows.push(h("tr", { class: mine === theirs ? "" : "warn" }, h("td", {}, `${+month.slice(5)}월`), h("td", {}, label), h("td", { class: "num" }, money(mine)), h("td", { class: "num" }, money(theirs)), h("td", {}, mine === theirs ? "✓" : "다름")));
+      }
+    }
+
+    const saveBtn = h("button", { type: "button" }, "저장");
+    const saveNote = h("p", { class: "muted" });
+    function drawSave() {
+      const missingFund = newOff.filter((l) => !l.fund_type_id).length;
+      const missingCat = labels.filter((label) => newExp.some((l) => l.label === label) && !mapping[label].category_id).length;
+      const nothing = !newOff.length && !newExp.length && ![...goneChecks.values()].some((c) => c.checked);
+      saveBtn.disabled = missingFund > 0 || missingCat > 0 || nothing;
+      saveNote.textContent = missingFund ? `헌금 종류를 고를 줄이 ${missingFund}개 있습니다.` : missingCat ? `지출 항목을 고를 줄이 ${missingCat}개 있습니다.` : nothing ? "새로 저장할 내용이 없습니다." : `헌금 ${newOff.length}건, 지출 ${newExp.length}건을 저장합니다.`;
+    }
+    saveBtn.onclick = () => act(saveBtn, async () => {
+      const offs = newOff.map(asOffering), exps = newExp.map(asExpense);
+      let added = 0;
+      for (let i = 0; i < offs.length + exps.length; i += 40) {
+        const part = [...offs, ...exps].slice(i, i + 40);
+        const res = await api("POST", "/api/import/save", { offerings: part.filter((x) => x.key.startsWith("xl:o")), expenses: part.filter((x) => x.key.startsWith("xl:e")) });
+        added += res.added;
+      }
+      let voided = 0;
+      for (const [id, c] of goneChecks) {
+        if (!c.checked) continue;
+        const [kind, n] = id.split(":");
+        await api("POST", `/api/${kind}/${n}/void`, { reason: "엑셀 장부에서 지우거나 고친 줄 (엑셀 올리기)" });
+        voided++;
+      }
+      toast(`${added}건을 저장했습니다.${voided ? ` ${voided}건을 취소했습니다.` : ""}`);
+      await preview();
+    });
+
+    const goneRows = [
+      ...check.gone.offerings.map((g) => ({ id: `offerings:${g.id}`, text: `${g.offering_date} · 헌금 · ${g.giver ?? "무명"} · ${g.fund_type_name} · ${money(g.amount_cents)}` })),
+      ...check.gone.expenses.map((g) => ({ id: `expenses:${g.id}`, text: `${g.expense_date} · 지출 · ${g.category_name ?? ""} · ${money(g.total_cents)}${g.note ? ` · ${g.note}` : ""}` })),
+    ].map((g) => {
+      const box = h("input", { type: "checkbox" });
+      box.onchange = drawSave;
+      goneChecks.set(g.id, box);
+      return h("label", { class: "check-row" }, box, ` ${g.text}`);
+    });
+
+    const table = (head, rows) => h("div", { class: "table-wrap" }, h("table", {}, h("thead", {}, h("tr", {}, head.map((t) => h("th", {}, t)))), h("tbody", {}, rows)));
+    const total = (lines) => money(lines.reduce((s, l) => s + l.amount_cents, 0));
+    drawSave();
+    out.replaceChildren(...[
+      h("div", { class: "card" },
+        h("h3", {}, `미리보기 — ${book.name}`),
+        h("p", {}, `헌금: 새로 ${newOff.length}건 (${total(newOff)}), 이미 저장됨 ${offLines.length - newOff.length}건`),
+        h("p", {}, `지출: 새로 ${newExp.length}건 (${total(newExp)}), 이미 저장됨 ${expLines.length - newExp.length}건`),
+        h("p", { class: "muted" }, "아직 저장하지 않았습니다. 아래를 확인한 뒤 맨 아래 [저장]을 누르세요. 엑셀 파일 자체는 서버로 보내지 않습니다.")),
+      [...book.off.problems, ...book.exp.problems].length
+        ? h("div", { class: "card" }, h("h3", {}, "읽으면서 확인한 점"), h("ul", {}, [...book.off.problems, ...book.exp.problems].map((p) => h("li", {}, p))))
+        : null,
+      unknownFund.length
+        ? h("div", { class: "card" }, h("h3", {}, "'기타' 헌금의 종류 고르기"),
+            table(["날짜", "드린이", "금액", "비고", "종류"], unknownFund.map((l) => h("tr", {}, h("td", {}, l.date), h("td", {}, l.giver || "무명"), h("td", { class: "num" }, money(l.amount_cents)), h("td", {}, l.note ?? ""), h("td", {}, fundSel(l))))))
+        : null,
+      visitors.length
+        ? h("div", { class: "card" }, h("h3", {}, "교인 명부에서 찾지 못한 이름"),
+            h("p", { class: "muted" }, "방문자 이름으로 저장됩니다. 명부에 있는 분이면 엑셀의 이름을 명부와 똑같이 고친 뒤 다시 올리세요. (같은 이름이 둘이면 누구인지 알 수 없어 방문자로 저장됩니다)"),
+            h("ul", {}, [...new Set(visitors.map((l) => `${l.giver}${giverOf.get(l.key).reason === "same_name" ? " (같은 이름 여러 명)" : ""}`))].map((t) => h("li", {}, t))))
+        : null,
+      mapRows.length ? h("div", { class: "card" }, h("h3", {}, "지출 항목 맞추기"), h("p", { class: "muted" }, "한 번 고르면 다음부터 기억합니다."), table(["엑셀 항목", "앱 지출 항목", "지급"], mapRows)) : null,
+      goneRows.length
+        ? h("div", { class: "card" }, h("h3", {}, "엑셀에서 사라진 줄"),
+            h("p", { class: "muted" }, "전에 올렸지만 지금 파일에는 없는 줄입니다 (엑셀에서 지우거나 금액·이름을 고친 경우). 취소할 줄에 체크하면 저장할 때 취소됩니다. 고친 줄은 새 줄로 다시 들어갑니다."),
+            goneRows)
+        : null,
+      compareRows.length
+        ? h("div", { class: "card" }, h("h3", {}, "엑셀 요약(Summary)과 대조"),
+            h("p", { class: "muted" }, "파일에서 읽은 줄의 월 합계와 엑셀 Summary 시트의 숫자입니다. '다름'은 시작 날짜 이전 주일이 섞였거나 칸이 어긋난 경우일 수 있습니다."),
+            table(["월", "항목", "읽은 합계", "엑셀 요약", ""], compareRows))
+        : null,
+      newOff.length ? h("details", { class: "card" }, h("summary", {}, `새 헌금 ${newOff.length}건 보기`), table(["날짜", "드린이", "종류", "방법", "금액"], newOff.map((l) => h("tr", {}, h("td", {}, l.date), h("td", {}, l.giver || "무명"), h("td", {}, l.fundLabel), h("td", {}, METHOD_LABEL[l.method]), h("td", { class: "num" }, money(l.amount_cents)))))) : null,
+      newExp.length ? h("details", { class: "card" }, h("summary", {}, `새 지출 ${newExp.length}건 보기`), table(["날짜", "항목", "금액", "비고"], newExp.map((l) => h("tr", {}, h("td", {}, l.date), h("td", {}, l.label), h("td", { class: "num" }, money(l.amount_cents)), h("td", {}, l.note ?? ""))))) : null,
+      h("div", { class: "card" }, saveNote, h("div", { class: "row" }, saveBtn)),
+    ].filter(Boolean));
+  }
+
+  paint(ticket,
+    h("h2", {}, "엑셀 올리기"),
+    h("div", { class: "card" },
+      h("p", {}, "재정부 엑셀 장부를 그대로 올리면 새로 적은 줄만 장부에 더해집니다. 매주 같은 파일을 올려도 두 번 들어가지 않습니다."),
+      drop,
+      h("label", { class: "field mt" }, "이 날짜부터 가져오기", fromInput)),
+    out);
+}
+
+/** Expense categories in order, with 세부 항목 shown as "큰 항목 › 세부". */
+function withCategoryPaths(cats) {
+  const byId = new Map(cats.map((c) => [c.id, c]));
+  const top = cats.filter((c) => !c.parent_id || !byId.has(c.parent_id));
+  const out = [];
+  for (const t of top) {
+    out.push(t);
+    for (const c of cats.filter((x) => x.parent_id === t.id)) out.push({ ...c, name: `${t.name} › ${c.name}` });
+  }
+  return out;
+}
+
+const routes = { entry: () => { location.replace("#offerings/cash"); }, offerings: renderOfferingsTab, expenses: renderExpenses, registry: renderRegistry, settings: renderSettings, reports: renderReports, audit: renderAudit, excel: renderExcel };
 const roleText = () => `${state.me.name} · ${isEditor() ? "재정 기록" : "재정 열람"}${isRegistryAdmin() ? " · 관리자" : ""}`;
 
 async function route() {
@@ -1772,6 +2139,7 @@ async function start() {
   for (const tab of ["registry", "settings", "reports"]) document.querySelector(`.tabs a[data-tab="${tab}"]`).hidden = !isRegistryAdmin();
   document.body.classList.toggle("no-registry", !isRegistryAdmin());
   document.querySelector('.tabs a[data-tab="registry"]').hidden = !isRegistryAdmin(); // pastor only
+  document.querySelector('.tabs a[data-tab="excel"]').hidden = !isEditor(); // 엑셀 올리기: finance editors
   document.getElementById("church-name").textContent = state.settings.church_name || "교회 회계";
   document.title = `${state.settings.church_name || "교회"} 회계`;
   document.getElementById("who").textContent = roleText();

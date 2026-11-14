@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { accessVerifier, authenticate, guardRegistryReads, guardWrites, pastorOnly } from "./auth";
 import { expenseRoutes, recurringRoutes } from "./routes/expenses";
+import { importRoutes } from "./routes/importExcel";
 import { lookupRoutes } from "./routes/lookups";
 import { geminiReader, type ReceiptReader } from "./ocr";
 import { attachmentRoutes } from "./routes/attachments";
@@ -57,6 +58,7 @@ export function createApp(verify: TokenVerifier = accessVerifier, readReceipt: R
   app.route("/api/expenses", expenseRoutes);
   app.route("/api/recurring-expenses", recurringRoutes);
   app.route("/api/reports", reportRoutes);
+  app.route("/api/import", importRoutes);
   app.route("/api", attachmentRoutes(readReceipt));
 
   app.notFound((c) => c.json({ error: "찾을 수 없습니다." }, 404));

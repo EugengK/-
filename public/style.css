@@ -113,3 +113,11 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
 .read-status { white-space: pre-line; font-size: 14px; padding: 8px 10px; border-radius: 8px; background: var(--brand-soft); color: var(--brand); }
 .read-status.ok { background: #e7f5ec; color: var(--ok); }
 .read-status.warn { background: #fff7e6; color: #8a5a00; }
+/* 엑셀 올리기 */
+.dropzone { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 28px 12px; border: 2px dashed var(--line); border-radius: 12px; text-align: center; cursor: pointer; color: inherit; }
+.dropzone.over { border-color: #1f4e79; background: #eef4fb; }
+.dropzone input[type="file"] { max-width: 100%; }
+.table-wrap { overflow-x: auto; }
+tr.warn td { background: #fff7e6; color: #8a5a00; }
+label.check-row { display: block; margin: 6px 0; color: inherit; font-size: 14px; cursor: pointer; }
+label.field { margin-top: 12px; }
