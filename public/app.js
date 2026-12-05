@@ -1932,8 +1932,10 @@ async function renderExcel() {
         const ws = wb.Sheets[wb.SheetNames.find((n) => xlKey(n) === xlKey(name)) ?? ""];
         return ws ? XLSX.utils.sheet_to_json(ws, { header: 1, raw: true, defval: "" }) : null;
       };
-      const income = sheet("수입내역"), spend = sheet("지출"), summary = sheet("Summary");
-      if (!income && !spend) throw new Error("'수입내역' 이나 '지출' 시트가 없습니다. 재정부 장부 파일이 맞는지 확인하세요.");
+      // The giver-by-giver sheet is called 수입내역 in older workbooks and 드린이 in the 2026 one.
+      // (헌금수입내역 is the weekly overview by fund, with no givers, so it is not read.)
+      const income = sheet("수입내역") ?? sheet("드린이"), spend = sheet("지출"), summary = sheet("Summary");
+      if (!income && !spend) throw new Error("'수입내역'(또는 '드린이') 이나 '지출' 시트가 없습니다. 재정부 장부 파일이 맞는지 확인하세요.");
       const off = income ? readOfferingSheet(XLSX, income, funds) : { lines: [], problems: [] };
       const yearText = xlText(spend?.[0]?.find((c) => /\d{4}/.test(xlText(c))) ?? "");
       const year = +(yearText.match(/(20\d{2})/)?.[1] ?? off.lines[0]?.date.slice(0, 4) ?? hobartToday().slice(0, 4));

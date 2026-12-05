@@ -50,6 +50,13 @@ describe("엑셀 올리기", () => {
     expect(check2.offerings.every((o: any) => o.exists)).toBe(true);
   });
 
+  it("treats unnamed plate offerings (현금, 주일헌금) as anonymous, not as visitors", async () => {
+    await setup();
+    const lines = { offerings: [offering("1", "현금", 32500), offering("2", "주일헌금", 21000), offering("3", "주일학교", 1700)], expenses: [] };
+    const check = await json(await call("POST", "/api/import/check", { as: EDITOR, body: { ...lines, from: "2026-11-01", to: "2026-11-30" } }));
+    expect(check.offerings.map((o: any) => o.giver.kind)).toEqual(["anonymous", "anonymous", "visitor"]);
+  });
+
   it("lists lines that were removed or changed in the file, without touching them", async () => {
     const { car } = await setup();
     const lines = { offerings: [offering("1", "김철수"), offering("2", "무명")], expenses: [{ key: "xl:e:1", date: "2026-11-08", category_id: car.id, amount_cents: 500, account: "cash", note: null }] };
