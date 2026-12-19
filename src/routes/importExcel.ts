@@ -73,7 +73,8 @@ function giverResolver(members: { id: number; name: string }[]) {
   }
   return (raw: string): Giver => {
     const text = raw.trim();
-    if (ANONYMOUS.has(nameKey(text))) return { kind: "anonymous" };
+    const key = nameKey(text);
+    if (ANONYMOUS.has(key) || /^(무명|익명|무기명)\d+$/.test(key)) return { kind: "anonymous" }; // "무명 1", "무명2"
     const first = text.split(/\s*(?:&|,|\/|\+|및)\s*/)[0] ?? text;
     for (const candidate of [text, first]) {
       const found = byName.get(nameKey(candidate));

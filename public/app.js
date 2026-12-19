@@ -1817,9 +1817,14 @@ function readOfferingSheet(XLSX, rows, funds) {
   const noteCol = col("비고", "메모");
   if (dateCol < 0 || giverCol < 0) throw new Error("'수입내역' 시트 첫 줄에서 '날자'와 '드린이' 칸을 찾지 못했습니다.");
   const fundByKey = new Map(funds.map((f) => [xlKey(f.name), f]));
+  // Every column between 드린이 and 합계 is an amount column. One that matches no offering type
+  // (기타, or a new column such as 주일학교헌금) is never skipped silently: its lines wait in the
+  // preview until a person picks the type.
+  const totalCol = header.findIndex((c, i) => i > giverCol && c === "합계");
+  const fundAlias = { 주일학교헌금: "어린이예배헌금", 어린이예배: "어린이예배헌금" };
   const amountCols = header
-    .map((hd, i) => ({ i, label: xlText(rows[0][i]), fund: fundByKey.get(hd) ?? null }))
-    .filter((c) => c.fund || xlKey(c.label) === "기타");
+    .map((hd, i) => ({ i, label: xlText(rows[0][i]), fund: fundByKey.get(hd) ?? fundByKey.get(fundAlias[hd]) ?? null }))
+    .filter((c) => c.label && (c.fund || xlKey(c.label) === "기타" || (c.i > giverCol && c.i !== dateCol && c.i !== noteCol && c.i !== methodCol && (totalCol < 0 ? false : c.i < totalCol))));
   const lines = [], problems = [];
   const next = keyer();
   let date = null, method = "cash", dayTotal = 0;
@@ -1846,7 +1851,7 @@ function readOfferingSheet(XLSX, rows, funds) {
       if (a.cents < 0) { problems.push(`${rowNo}번째 줄: ${a.label} 금액이 0보다 작아 뺐습니다.`); continue; }
       lines.push({
         key: next(`xl:o|${date}|${xlKey(giver) || "무명"}|${xlKey(a.label)}|${a.cents}`),
-        date, giver, fundLabel: a.label, fund_type_id: a.fund?.id ?? null, amount_cents: a.cents, method, note, rowNo,
+        date, giver, fundLabel: a.label, fund_type_id: a.fund?.id ?? null, needsFund: !a.fund, amount_cents: a.cents, method, note, rowNo,
       });
     }
   });
@@ -1987,7 +1992,7 @@ async function renderExcel() {
       s.onchange = () => { l.chosenFund = l.fund_type_id = s.value ? +s.value : null; drawSave(); };
       return s;
     };
-    const unknownFund = newOff.filter((l) => xlKey(l.fundLabel) === "기타");
+    const unknownFund = newOff.filter((l) => l.needsFund);
     const visitors = newOff.filter((l) => giverOf.get(l.key)?.kind === "visitor");
 
     const mapRows = labels.filter((label) => newExp.some((l) => l.label === label)).map((label) => {
