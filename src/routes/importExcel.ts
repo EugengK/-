@@ -61,7 +61,8 @@ type Giver =
   | { kind: "member"; member_id: number; member_name: string }
   | { kind: "visitor"; visitor_name: string; reason: "not_found" | "same_name" };
 
-const ANONYMOUS = new Set(["", "무명", "익명", "무기명"]);
+// "현금" / "주일헌금" in the 드린이 column are plate offerings counted without a name, not people.
+const ANONYMOUS = new Set(["", "무명", "익명", "무기명", "현금", "주일헌금"]);
 
 /** Who an Excel 드린이 cell means. Couples ("홍길동 & 김영희") count for the first person named. */
 function giverResolver(members: { id: number; name: string }[]) {
@@ -72,7 +73,8 @@ function giverResolver(members: { id: number; name: string }[]) {
   }
   return (raw: string): Giver => {
     const text = raw.trim();
-    if (ANONYMOUS.has(nameKey(text))) return { kind: "anonymous" };
+    const key = nameKey(text);
+    if (ANONYMOUS.has(key) || /^(무명|익명|무기명)\d+$/.test(key)) return { kind: "anonymous" }; // "무명 1", "무명2"
     const first = text.split(/\s*(?:&|,|\/|\+|및)\s*/)[0] ?? text;
     for (const candidate of [text, first]) {
       const found = byName.get(nameKey(candidate));
